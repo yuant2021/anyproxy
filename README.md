@@ -4,6 +4,7 @@ Anycast 网络下的出口代理（类似 Cloudflare WARP 的共享出口 IP）�
 
 - `anyproxy control`：控制平面，HTTP API，自动分配/回收/再平衡端口段，状态持久化。
 - `anyproxy node`：出口节点，SOCKS5（CONNECT + UDP ASSOCIATE）与 HTTP 代理（CONNECT + 绝对形式明文 HTTP），多出口 IP 负载均衡。
+- 回程导流：节点上的 eBPF 程序（TC ingress）把落到本机、但属于其他节点端口段的回包经 GRE 转给属主节点。
 
 ```mermaid
 sequenceDiagram
@@ -15,11 +16,13 @@ sequenceDiagram
     C->>A: SOCKS5/HTTP CONNECT
     A->>S: SYN 源 203.0.113.10:12345
     S-->>B: SYN-ACK 到 203.0.113.10:12345（anycast 落到最近的 B）
-    B-->>A: 按 /v1/routes 端口表转发
+    B-->>A: eBPF 查端口表，GRE 封装转发
     A-->>C: 数据
 ```
 
 ## 构建与运行
+
+Linux 上构建需要 `clang` 与内核 uapi/libbpf 头文件（Debian/Ubuntu：`clang libbpf-dev linux-libc-dev`；可用 `CLANG=` 指定编译器），`build.rs` 会编译 `bpf/steer.bpf.c` 并嵌入二进制。
 
 ```sh
 cargo build --release
@@ -59,6 +62,35 @@ curl -x socks5h://alice:change-me@127.0.0.1:1080 https://ifconfig.me
 - 明文 HTTP：每个请求一条上游连接并强制 `Connection: close`，去掉逐跳头与 `Proxy-Authorization`。
 - 安全：`[[users]]` 同时用于 SOCKS5 用户名/密码与 HTTP `Proxy-Authorization: Basic`；`deny_private = true`（默认）拒绝回环、私网、链路本地、CGNAT、ULA、组播、文档等非公网目标。
 
+## 回程导流（eBPF）
+
+在节点配置里加 `[steering]` 即启用（需 Linux 6.6+，root 或 `CAP_BPF`+`CAP_NET_ADMIN`，iproute2）：
+
+```toml
+addr = "10.0.1.5"              # 本节点 underlay 地址，其他节点把回包发到这里
+tcp_mss = 1432                 # 可选：上联 MTU 1500 - 40 - 28，给 GRE 头留空间
+
+[steering]
+interfaces = ["eth0"]          # 收到出口 IP 回包的以太网上联
+# tunnel_v4 = "apx-gre4"       # collect_md GRE 设备，不存在时自动创建
+# tunnel_v6 = "apx-gre6"       # IPv6 underlay 用的 ip6gre 设备
+# resync_secs = 30
+```
+
+```mermaid
+flowchart LR
+    P[上联 eth0 收包] --> T{TC ingress<br/>steer_ingress}
+    T -->|目的不是出口 IP / 端口不在范围 / 本节点的块 / 分片| L[本机协议栈]
+    T -->|块属于节点 X| K[bpf_skb_set_tunnel_key<br/>dst = X.addr]
+    K --> G[apx-gre4 / apx-gre6] --> X[节点 X 的 GRE 设备解封装<br/>内层包交给本地 socket]
+```
+
+- 数据面：`bpf/steer.bpf.c`，以 TCX 挂在 `interfaces` 的 ingress。按 `(目的 IP, (端口 - start) / block_size)` 查哈希表；ICMP 差错报文（目的不可达/超时/参数问题，含 IPv6 Packet Too Big）按被引用报文的**源端口**导流，PMTU 发现照常工作。IPv4 分片与 IPv6 扩展头不导流。
+- 封装：交给 collect_md 的 `gre`/`ip6gre` 设备（`external` 模式，内核做封装与路由），underlay 地址族取属主节点 `addr` 的族；接收端同一设备负责解封装，内层包原样交给本地 socket。外层不置 DF，超出 underlay MTU 时由 IP 分片；设置 `tcp_mss` 可避免。
+- 控制：节点每次心跳发现分配代数变化（以及每 `resync_secs`）就拉取 `GET /v1/routes`，只增删变化的条目；`draining` 块仍转给原属主；隔离中的块不导流。拉取失败时保留旧表。导流计数（`steered`/`icmp_steered`/`errors`/`entries`/`generation`）随心跳上报，见 `GET /v1/nodes` 的 `steer` 字段。
+- 失败处理：属主不可达（无 `addr`、无 IPv6 隧道）的包直接丢弃而不是交给本机，避免本机协议栈回 RST 打断属主的连接。TCX 链接随进程退出自动卸载，崩溃的节点不会带着过期表继续转发。
+- 要求：`net.ipv4.conf.all.rp_filter` 不能是 1（严格模式会丢掉隧道上解封装出来的包；隧道设备自身会被设为 0）。只支持以太网上联。
+
 ## 控制平面 API
 
 除 `/healthz` 外都需 `Authorization: Bearer <token>`；未配置对应 token 时开放（启动时告警）。
@@ -73,7 +105,7 @@ curl -x socks5h://alice:change-me@127.0.0.1:1080 https://ifconfig.me
 | GET | `/v1/egress` | admin | 出口 IP 及空闲/隔离/各节点端口数 |
 | PUT | `/v1/egress/{ip}` | admin | 新增或修改 `{"weight": 2, "enabled": false}` |
 | DELETE | `/v1/egress/{ip}` | admin | 删除出口 IP |
-| GET | `/v1/routes` | node 或 admin | 回程导流表：`ip` + 端口区间 → 节点及其 `addr` |
+| GET | `/v1/routes` | node 或 admin | 回程导流表 `{generation, layout, routes}`：`ip` + 端口区间 → 节点及其 `addr` |
 | GET | `/v1/state` | admin | 完整状态（与 `state_file` 相同） |
 
 ```sh
@@ -87,7 +119,7 @@ curl -X PUT -H 'Authorization: Bearer change-me-admin' -H 'Content-Type: applica
 ## 部署要点
 
 1. 所有节点通过 BGP 宣告出口 IP 前缀，出口 IP 路由到本机（如 `ip route add local 203.0.113.0/24 dev lo`）。
-2. 回程导流不在本程序内：anycast 回包会落到任意节点，需要一层按目的端口转发的数据面（L4 负载均衡、nftables/tc/XDP + GUE/IPIP 隧道等），规则来源为 `GET /v1/routes`。`draining` 条目仍需转发，直到其消失。
+2. 每个节点开启 `[steering]` 并配置可互通的 `addr`；节点之间放通 GRE（IP 协议 47）。也可以不用内置导流，改由外部 L4 负载均衡按 `GET /v1/routes` 转发。
 3. `drain_secs` 至少应覆盖期望保留的长连接时长；`grace_secs` 覆盖失联节点上残留流量的消亡时间。
 4. 控制平面是单实例；它短暂不可用不影响已有租约，超过 `node_ttl_secs` 后节点停止新建连接（失效即关闭）。
 
@@ -98,3 +130,11 @@ cargo test
 ```
 
 端到端测试在进程内启动控制平面与节点，以 `127.0.0.1`/`127.0.0.2`/`127.0.0.3` 作为出口 IP，校验 SOCKS5/HTTP/UDP 流量的源端口都落在发起节点的租约内、认证与目标策略、租约过期后拒绝新连接，以及内核端口模式（内核不支持时跳过）。
+
+回程导流测试需要 root（网络命名空间、TC、BPF）：
+
+```sh
+scripts/test-steering.sh
+```
+
+它用 4 个网络命名空间搭出两个共享出口 IP 的节点和一台服务器，服务器到出口 IP 的路由只指向节点 B；经节点 A 发起的 TCP/UDP 流量只有在 B 把回包导流给 A 时才能完成，并核对 B 上报的导流计数。

@@ -56,6 +56,7 @@ pub struct Dialer {
     kernel: Option<PortRange>,
     deny_private: bool,
     connect_timeout: Duration,
+    tcp_mss: Option<u32>,
 }
 
 impl Dialer {
@@ -65,8 +66,9 @@ impl Dialer {
         kernel: Option<PortRange>,
         deny_private: bool,
         connect_timeout: Duration,
+        tcp_mss: Option<u32>,
     ) -> Self {
-        Self { table, balancer: Balancer::new(balance), kernel, deny_private, connect_timeout }
+        Self { table, balancer: Balancer::new(balance), kernel, deny_private, connect_timeout, tcp_mss }
     }
 
     pub fn allowed(&self, ip: IpAddr) -> bool {
@@ -151,7 +153,7 @@ impl Dialer {
         for _ in 0..ATTEMPTS_PER_SLOT {
             let Some(port) = slot.acquire(Transport::Tcp) else { return Ok(None) };
             let claim = Claim::new(slot.clone(), Transport::Tcp, Some(port));
-            let sock = tcp_socket(slot.ip)?;
+            let sock = self.tcp_socket(slot.ip)?;
             match sock.bind(&SocketAddr::new(slot.ip, port).into()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
@@ -180,7 +182,7 @@ impl Dialer {
         while !ranges.is_empty() {
             let r = ranges.swap_remove(weighted_index(&ranges));
             let claim = Claim::new(slot.clone(), Transport::Tcp, None);
-            let sock = tcp_socket(slot.ip)?;
+            let sock = self.tcp_socket(slot.ip)?;
             set_kernel_port_range(&sock, r)?;
             sock.bind(&SocketAddr::new(slot.ip, 0).into())?;
             match self.connect(sock, dst).await {
@@ -208,6 +210,17 @@ impl Dialer {
             }
             Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")),
         }
+    }
+
+    fn tcp_socket(&self, ip: IpAddr) -> io::Result<Socket> {
+        let s = new_socket(ip, Type::STREAM, Protocol::TCP)?;
+        // Lets a port whose previous flow is in TIME_WAIT be reused.
+        s.set_reuse_address(true)?;
+        s.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(60)))?;
+        if let Some(mss) = self.tcp_mss {
+            s.set_tcp_mss(mss)?;
+        }
+        Ok(s)
     }
 
     /// Binds a UDP socket on an egress IP and a port from its slice.
@@ -295,14 +308,6 @@ fn new_socket(ip: IpAddr, ty: Type, proto: Protocol) -> io::Result<Socket> {
     // on an interface; freebind lets us bind them regardless.
     #[cfg(target_os = "linux")]
     linux::setsockopt_u32(&s, libc::SOL_IP, linux::IP_FREEBIND, 1)?;
-    Ok(s)
-}
-
-fn tcp_socket(ip: IpAddr) -> io::Result<Socket> {
-    let s = new_socket(ip, Type::STREAM, Protocol::TCP)?;
-    // Lets a port whose previous flow is in TIME_WAIT be reused.
-    s.set_reuse_address(true)?;
-    s.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(60)))?;
     Ok(s)
 }
 

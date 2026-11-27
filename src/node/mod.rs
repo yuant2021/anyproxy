@@ -6,6 +6,7 @@ pub mod dial;
 pub mod egress;
 mod http;
 mod socks5;
+pub mod steer;
 mod udp;
 
 use std::fmt;
@@ -53,11 +54,19 @@ pub struct NodeConfig {
     pub connect_timeout_secs: f64,
     #[serde(default = "default_udp_idle")]
     pub udp_idle_secs: f64,
+    /// MSS advertised on outbound TCP flows. Set it to leave room for the
+    /// steering tunnel header (uplink MTU - 40 - 28 for IPv4 over GRE) so
+    /// forwarded replies are not fragmented on the underlay.
+    #[serde(default)]
+    pub tcp_mss: Option<u32>,
     #[serde(default)]
     pub listen: Vec<Listen>,
     /// Proxy credentials; empty means no authentication.
     #[serde(default)]
     pub users: Vec<User>,
+    /// eBPF return-path steering (Linux).
+    #[serde(default)]
+    pub steering: Option<steer::SteerConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -176,6 +185,16 @@ impl Node {
         if cfg.users.is_empty() {
             warn!("no [[users]] configured: the proxy accepts unauthenticated clients");
         }
+        let steering = match &cfg.steering {
+            Some(sc) => {
+                if cfg.addr.is_none() {
+                    warn!("steering is on but addr is unset: other nodes cannot forward replies to this node");
+                }
+                let resync = duration("steering.resync_secs", sc.resync_secs)?;
+                Some((steer::Steering::start(sc, &node_id).context("starting return-path steering")?, resync))
+            }
+            None => None,
+        };
 
         let table = Arc::new(EgressTable::default());
         let ctx = Arc::new(Ctx {
@@ -185,20 +204,13 @@ impl Node {
                 kernel,
                 cfg.deny_private,
                 duration("connect_timeout_secs", cfg.connect_timeout_secs)?,
+                cfg.tcp_mss,
             ),
             users: cfg.users.clone(),
             udp_idle: duration("udp_idle_secs", cfg.udp_idle_secs)?,
             handshake_timeout: Duration::from_secs(10),
         });
-        let agent = agent::Agent::new(
-            &cfg.control_url,
-            &node_id,
-            cfg.token.clone(),
-            heartbeat,
-            cfg.weight,
-            cfg.addr.clone(),
-            table.clone(),
-        )?;
+        let agent = agent::Agent::new(&cfg, &node_id, heartbeat, table.clone(), steering)?;
         let mut listeners = Vec::with_capacity(cfg.listen.len());
         for l in &cfg.listen {
             let listener = TcpListener::bind(l.addr).await.with_context(|| format!("binding {} {}", l.proto, l.addr))?;

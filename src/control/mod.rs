@@ -18,9 +18,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-pub use alloc::{Block, Egress, EgressView, InstanceConflict, Layout, Node, PortCount, State, Timing};
+pub use alloc::{Block, Egress, EgressView, InstanceConflict, Node, PortCount, State, Timing};
 
-use crate::proto::{EgressUpdate, HeartbeatRequest, Lease, NodeUpdate, Route};
+use crate::proto::{EgressUpdate, HeartbeatRequest, Layout, Lease, NodeUpdate, RouteTable};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -436,9 +436,9 @@ async fn delete_egress(Shared(app): App, Path(ip): Path<IpAddr>, headers: Header
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn routes(Shared(app): App, headers: HeaderMap) -> Result<Json<Vec<Route>>, ApiError> {
+async fn routes(Shared(app): App, headers: HeaderMap) -> Result<Json<RouteTable>, ApiError> {
     app.authorize(&headers, Role::Any)?;
-    Ok(Json(app.state.lock().unwrap().routes()))
+    Ok(Json(app.state.lock().unwrap().route_table()))
 }
 
 async fn dump_state(Shared(app): App, headers: HeaderMap) -> Result<Json<State>, ApiError> {

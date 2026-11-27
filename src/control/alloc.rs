@@ -7,7 +7,8 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::proto::{
-    EgressLease, EgressStats, EgressUpdate, HeartbeatRequest, Lease, PortRange, Route, merge_ranges,
+    EgressLease, EgressStats, EgressUpdate, HeartbeatRequest, Layout, Lease, Route, RouteTable, SteerStats,
+    merge_ranges,
 };
 
 /// Ownership state of one port block of one egress IP.
@@ -23,32 +24,6 @@ pub enum Block {
     Owned { node: String },
     Draining { node: String, until_ms: u64 },
     Quarantine { until_ms: u64 },
-}
-
-/// How each egress IP's port space is cut into blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Layout {
-    pub start: u16,
-    pub end: u16,
-    pub block_size: u16,
-}
-
-impl Layout {
-    pub fn new(start: u16, end: u16, block_size: u16) -> anyhow::Result<Self> {
-        anyhow::ensure!(start > 0 && start <= end, "port_range must satisfy 1 <= start <= end");
-        anyhow::ensure!(block_size > 0, "block_size must be positive");
-        Ok(Self { start, end, block_size })
-    }
-
-    pub fn block_count(&self) -> usize {
-        (usize::from(self.end - self.start) + 1).div_ceil(usize::from(self.block_size))
-    }
-
-    pub fn block_range(&self, i: usize) -> PortRange {
-        let start = u32::from(self.start) + i as u32 * u32::from(self.block_size);
-        let end = (start + u32::from(self.block_size) - 1).min(u32::from(self.end));
-        PortRange { start: start as u16, end: end as u16 }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +53,8 @@ pub struct Node {
     pub last_seen_ms: u64,
     #[serde(default)]
     pub stats: Vec<EgressStats>,
+    #[serde(default)]
+    pub steer: Option<SteerStats>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -187,6 +164,7 @@ impl State {
                 n.addr.clone_from(&req.addr);
                 n.version.clone_from(&req.version);
                 n.stats.clone_from(&req.stats);
+                n.steer = req.steer;
                 n.last_seen_ms = now;
                 Ok(false)
             }
@@ -202,6 +180,7 @@ impl State {
                         joined_ms: now,
                         last_seen_ms: now,
                         stats: req.stats.clone(),
+                        steer: req.steer,
                     },
                 );
                 self.generation += 1;
@@ -334,6 +313,10 @@ impl State {
             out.extend(run);
         }
         out
+    }
+
+    pub fn route_table(&self) -> RouteTable {
+        RouteTable { generation: self.generation, layout: self.layout, routes: self.routes() }
     }
 
     pub fn ports_of(&self, id: &str) -> BTreeMap<IpAddr, PortCount> {
@@ -517,6 +500,7 @@ fn pick_free(blocks: &[Block], node: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::PortRange;
 
     const T: Timing = Timing { node_ttl_ms: 1_000, grace_ms: 500, drain_ms: 2_000, reserve_ratio: 0.0 };
     const IP: &str = "192.0.2.1";

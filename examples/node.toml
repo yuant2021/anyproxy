@@ -17,6 +17,7 @@ port_mode = "exclusive"
 deny_private = true
 connect_timeout_secs = 10
 udp_idle_secs = 120
+# tcp_mss = 1432                         # leave room for the steering GRE header
 
 [[listen]]
 proto = "socks5"
@@ -29,3 +30,10 @@ addr = "0.0.0.0:8080"
 [[users]]
 username = "alice"
 password = "change-me"
+
+# eBPF return-path steering (Linux 6.6+, CAP_BPF + CAP_NET_ADMIN).
+[steering]
+interfaces = ["eth0"]
+# tunnel_v4 = "apx-gre4"
+# tunnel_v6 = "apx-gre6"
+# resync_secs = 30
