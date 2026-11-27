@@ -1,0 +1,31 @@
+# anyproxy egress node
+node_id = "sjc-01"                       # defaults to the hostname
+control_url = "http://10.0.0.1:7700"
+token = "change-me-node"
+
+weight = 1                               # share of every egress IP's ports
+addr = "10.0.1.5"                        # unicast address published in /v1/routes
+heartbeat_secs = 3
+
+# round_robin | least_conn | hash (client IP keeps its egress IP) | random
+balance = "hash"
+# exclusive: one leased port per flow (portable)
+# kernel:    Linux 6.3+ IP_LOCAL_PORT_RANGE, ports shared across destinations;
+#            leased ranges are clamped to net.ipv4.ip_local_port_range
+port_mode = "exclusive"
+
+deny_private = true
+connect_timeout_secs = 10
+udp_idle_secs = 120
+
+[[listen]]
+proto = "socks5"
+addr = "0.0.0.0:1080"
+
+[[listen]]
+proto = "http"
+addr = "0.0.0.0:8080"
+
+[[users]]
+username = "alice"
+password = "change-me"

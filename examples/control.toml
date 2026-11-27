@@ -1,0 +1,33 @@
+# anyproxy control plane
+listen = "0.0.0.0:7700"
+state_file = "/var/lib/anyproxy/state.json"
+
+node_token = "change-me-node"
+admin_token = "change-me-admin"
+
+# A node silent for node_ttl_secs is dropped; nodes stop opening flows once
+# their own lease (same TTL, counted from the heartbeat send time) runs out.
+node_ttl_secs = 15
+# Ports of a dropped node stay unassigned this long.
+grace_secs = 60
+# Ports moved away from a live node during rebalancing: it keeps existing
+# flows but opens no new ones for this long; then they go to the new owner.
+drain_secs = 300
+# Share of blocks left free so a joining node gets ports immediately.
+reserve_ratio = 0.1
+
+# Source-port space of every egress IP, cut into blocks of block_size.
+port_range = [10240, 65535]
+block_size = 256
+
+# Seeded on first start; afterwards manage through PUT/DELETE /v1/egress/{ip}.
+[[egress]]
+ip = "203.0.113.10"
+weight = 1
+
+[[egress]]
+ip = "203.0.113.11"
+weight = 2
+
+[[egress]]
+ip = "2001:db8:100::10"
